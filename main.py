@@ -5,8 +5,8 @@ import html
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID") or os.getenv("CHANNEL_ID")
+BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+CHANNEL_ID = (os.getenv("TELEGRAM_CHANNEL_ID") or os.getenv("CHANNEL_ID") or "").strip()
 
 SEEN_FILE = "seen_jobs.json"
 MAX_POSTS_PER_RUN = 5
@@ -133,7 +133,6 @@ def create_job_image(job):
     img = Image.new("RGB", (width, height), (4, 10, 32))
     draw = ImageDraw.Draw(img)
 
-    # Background accents
     draw.rectangle((0, 0, width, 18), fill=(255, 190, 40))
     draw.ellipse((880, -180, 1320, 260), fill=(10, 35, 90))
     draw.ellipse((-160, 420, 260, 840), fill=(8, 28, 75))
@@ -203,10 +202,16 @@ def send_job_to_telegram(job):
             timeout=60
         )
 
-    response.raise_for_status()
+    if response.status_code != 200:
+        raise RuntimeError(f"Telegram error {response.status_code}: {response.text}")
+
     print(f"Posted: {job['title']} at {job['company']}")
 
 def main():
+    if not BOT_TOKEN or not CHANNEL_ID:
+        print("Missing Telegram bot token or channel ID secrets.")
+        return
+
     seen_jobs = load_seen_jobs()
     jobs = fetch_jobs()
 
