@@ -1,135 +1,238 @@
-import html
-import json
 import os
+import json
 import re
-from pathlib import Path
-
+import html
 import requests
+from PIL import Image, ImageDraw, ImageFont
 
-API_URL = "https://remotive.com/api/remote-jobs?category=software-dev&limit=50"
-SEEN_FILE = Path("data/seen_jobs.json")
-MAX_JOBS_PER_RUN = 3
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID") or os.getenv("CHANNEL_ID")
+
+SEEN_FILE = "seen_jobs.json"
+MAX_POSTS_PER_RUN = 5
+
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 def load_seen_jobs():
-    if not SEEN_FILE.exists():
-        return set()
-
-    with SEEN_FILE.open("r", encoding="utf-8") as file:
-        data = json.load(file)
-
-    return set(str(job_id) for job_id in data)
+    if os.path.exists(SEEN_FILE):
+        try:
+            with open(SEEN_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            return set()
+    return set()
 
 def save_seen_jobs(seen_jobs):
-    SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    with SEEN_FILE.open("w", encoding="utf-8") as file:
-        json.dump(sorted(seen_jobs), file, indent=2)
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(list(seen_jobs)), f, indent=2)
 
 def fetch_jobs():
-    response = requests.get(
-        API_URL,
-        headers={"User-Agent": "SpiderHire Job Alert Bot"},
-        timeout=30,
-    )
-    response.raise_for_status()
+    url = "https://remoteok.com/api"
+    headers = {"User-Agent": "Mozilla/5.0 SpiderHireBot/1.0"}
 
+    response = requests.get(url, headers=headers, timeout=30)
+    response.raise_for_status()
     data = response.json()
-    return data.get("jobs", [])
 
-def clean_description(description, limit=320):
-    text = re.sub(r"<[^>]+>", " ", description or "")
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
+    jobs = []
 
-    if len(text) > limit:
-        text = text[:limit].rsplit(" ", 1)[0] + "..."
+    for item in data:
+        if not isinstance(item, dict):
+            continue
 
-    return html.escape(text or "No description provided.")
+        title = item.get("position") or item.get("title")
+        company = item.get("company")
+        job_url = item.get("url") or item.get("apply_url")
 
-def format_job_message(job):
-    title = html.escape(job.get("title") or "Untitled role")
-    company = html.escape(job.get("company_name") or "Unknown company")
-    category = html.escape(job.get("category") or "Remote")
-    job_type = html.escape(job.get("job_type") or "Not specified")
-    location = html.escape(job.get("candidate_required_location") or "Remote")
-    salary = html.escape(job.get("salary") or "Not disclosed")
-    posted = html.escape((job.get("publication_date") or "")[:10] or "Not specified")
-    description = clean_description(job.get("description"))
+        if not title or not company or not job_url:
+            continue
 
-    tags = job.get("tags") or []
-    tag_text = ", ".join(html.escape(str(tag)) for tag in tags[:5]) or "Not specified"
+        salary_min = item.get("salary_min")
+        salary_max = item.get("salary_max")
 
-    return (
-        "<b>SpiderHire Job Alert</b>\n\n"
-        f"<b>{title}</b>\n\n"
-        f"<b>Company:</b> {company}\n"
-        f"<b>Category:</b> {category}\n"
-        f"<b>Type:</b> {job_type}\n"
-        f"<b>Location:</b> {location}\n"
-        f"<b>Salary:</b> {salary}\n"
-        f"<b>Posted:</b> {posted}\n"
-        f"<b>Skills/Tags:</b> {tag_text}\n\n"
-        f"<b>About the role:</b>\n{description}\n\n"
-        "Source: Remotive"
-    )
+        if salary_min and salary_max:
+            salary = f"${int(salary_min):,} - ${int(salary_max):,}"
+        elif salary_min:
+            salary = f"${int(salary_min):,}+"
+        elif salary_max:
+            salary = f"Up to ${int(salary_max):,}"
+        else:
+            salary = "Not specified"
 
-def send_telegram_message(text, job_url=None):
-    bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+        jobs.append({
+            "id": str(item.get("id") or job_url),
+            "title": title,
+            "company": company,
+            "location": item.get("location") or "Remote",
+            "salary": salary,
+            "url": job_url,
+            "tags": item.get("tags") or [],
+            "description": item.get("description") or ""
+        })
 
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    return jobs
 
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+def clean_hashtag(tag):
+    tag = re.sub(r"[^a-zA-Z0-9]", "", str(tag))
+    if not tag:
+        return None
+    return "#" + tag[:30]
 
-    if job_url:
-        payload["reply_markup"] = {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "Apply Now",
-                        "url": job_url,
-                    }
-                ]
-            ]
-        }
+def make_hashtags(job):
+    tags = ["#SpiderHire", "#RemoteJobs", "#Hiring", "#Jobs"]
 
-    response = requests.post(url, json=payload, timeout=30)
+    for tag in job.get("tags", [])[:5]:
+        cleaned = clean_hashtag(tag)
+        if cleaned and cleaned not in tags:
+            tags.append(cleaned)
+
+    text = f"{job['title']} {job['company']} {job['location']}".lower()
+
+    if "developer" in text or "engineer" in text or "software" in text:
+        tags.append("#TechJobs")
+    if "design" in text:
+        tags.append("#DesignJobs")
+    if "marketing" in text:
+        tags.append("#MarketingJobs")
+    if "data" in text:
+        tags.append("#DataJobs")
+
+    return " ".join(tags[:10])
+
+def wrap_text(draw, text, font, max_width):
+    words = str(text).split()
+    lines = []
+    current = ""
+
+    for word in words:
+        test = f"{current} {word}".strip()
+        box = draw.textbbox((0, 0), test, font=font)
+        width = box[2] - box[0]
+
+        if width <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+
+    if current:
+        lines.append(current)
+
+    return lines[:3]
+
+def get_font(path, size):
+    try:
+        return ImageFont.truetype(path, size)
+    except Exception:
+        return ImageFont.load_default()
+
+def create_job_image(job):
+    width, height = 1200, 630
+    img = Image.new("RGB", (width, height), (4, 10, 32))
+    draw = ImageDraw.Draw(img)
+
+    # Background accents
+    draw.rectangle((0, 0, width, 18), fill=(255, 190, 40))
+    draw.ellipse((880, -180, 1320, 260), fill=(10, 35, 90))
+    draw.ellipse((-160, 420, 260, 840), fill=(8, 28, 75))
+
+    brand_font = get_font(FONT_BOLD, 34)
+    title_font = get_font(FONT_BOLD, 56)
+    info_font = get_font(FONT_REGULAR, 34)
+    salary_font = get_font(FONT_BOLD, 36)
+
+    draw.text((60, 55), "SPIDERHIRE", fill=(255, 190, 40), font=brand_font)
+    draw.text((60, 100), "NEW JOB ALERT", fill=(150, 190, 255), font=info_font)
+
+    y = 175
+    for line in wrap_text(draw, job["title"], title_font, 1040):
+        draw.text((60, y), line, fill=(255, 255, 255), font=title_font)
+        y += 68
+
+    y += 25
+    draw.text((60, y), f"Company: {job['company']}"[:55], fill=(190, 215, 255), font=info_font)
+    y += 55
+    draw.text((60, y), f"Location: {job['location']}"[:55], fill=(190, 215, 255), font=info_font)
+    y += 55
+    draw.text((60, y), f"Salary: {job['salary']}", fill=(120, 255, 170), font=salary_font)
+
+    draw.text((60, 555), "Apply now on SpiderHire", fill=(255, 190, 40), font=info_font)
+
+    image_path = "job_card.png"
+    img.save(image_path)
+    return image_path
+
+def send_job_to_telegram(job):
+    if not BOT_TOKEN or not CHANNEL_ID:
+        raise ValueError("Missing Telegram bot token or channel ID secrets.")
+
+    image_path = create_job_image(job)
+
+    title = html.escape(job["title"])
+    company = html.escape(job["company"])
+    location = html.escape(job["location"])
+    salary = html.escape(job["salary"])
+    url = html.escape(job["url"])
+    hashtags = make_hashtags(job)
+
+    caption = f"""🕷️ <b>SpiderHire Job Alert</b>
+
+<b>{title}</b>
+
+🏢 <b>Company:</b> {company}
+📍 <b>Location:</b> {location}
+💰 <b>Salary:</b> {salary}
+
+🔗 <b>Apply:</b> {url}
+
+{hashtags}"""
+
+    telegram_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+
+    with open(image_path, "rb") as photo:
+        response = requests.post(
+            telegram_url,
+            data={
+                "chat_id": CHANNEL_ID,
+                "caption": caption[:1024],
+                "parse_mode": "HTML"
+            },
+            files={"photo": photo},
+            timeout=60
+        )
+
     response.raise_for_status()
+    print(f"Posted: {job['title']} at {job['company']}")
 
 def main():
     seen_jobs = load_seen_jobs()
     jobs = fetch_jobs()
 
-    new_jobs = []
+    print(f"Fetched {len(jobs)} jobs")
+    print(f"Already posted: {len(seen_jobs)}")
+
+    posted_count = 0
 
     for job in jobs:
-        job_id = str(job.get("id"))
+        if posted_count >= MAX_POSTS_PER_RUN:
+            break
 
-        if job_id and job_id not in seen_jobs:
-            new_jobs.append(job)
+        job_id = job["id"]
 
-    jobs_to_send = new_jobs[:MAX_JOBS_PER_RUN]
+        if job_id in seen_jobs:
+            continue
 
-    if not jobs_to_send:
-        print("No new jobs found.")
-        return
+        try:
+            send_job_to_telegram(job)
+            seen_jobs.add(job_id)
+            posted_count += 1
+        except Exception as e:
+            print(f"Failed to post job {job_id}: {e}")
 
-    sent_count = 0
-
-    for job in jobs_to_send:
-        message = format_job_message(job)
-        send_telegram_message(message, job.get("url"))
-
-        seen_jobs.add(str(job.get("id")))
-        save_seen_jobs(seen_jobs)
-        sent_count += 1
-
-    print(f"Done. Sent {sent_count} separate job alert(s).")
+    save_seen_jobs(seen_jobs)
+    print(f"New jobs posted: {posted_count}")
 
 if __name__ == "__main__":
     main()
